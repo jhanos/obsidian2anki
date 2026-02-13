@@ -1,0 +1,14 @@
+[project]
+name = "obsidian2anki"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = [
+    "ankiclientsync",
+    "genanki>=0.13.1",
+    "python-dotenv>=1.0.0",
+]
+
+[tool.uv.sources]
+ankiclientsync = { git = "https://github.com/jhanos/ankiclientsync.git", rev = "07cdc307f70d536642949e2c152fee0507e4d3f5" }

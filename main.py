@@ -1,0 +1,525 @@
+#!/usr/bin/env python3
+"""
+Search for markdown files containing #flashcards tag, extract flashcards,
+and sync them to an Anki server.
+"""
+
+import os
+import re
+import tempfile
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+from ankiclientsync import (
+    HttpSyncClient,
+    MediaSyncClient,
+    SyncActionRequired,
+    SyncAuth,
+    SyncClient,
+    SyncableCollection,
+)
+
+
+# Regex patterns for Obsidian image references
+# ![[image.png]] - Obsidian wiki-style
+OBSIDIAN_IMAGE_PATTERN = re.compile(r"!\[\[([^\]]+)\]\]")
+# ![alt](path/to/image.png) - Standard markdown
+MARKDOWN_IMAGE_PATTERN = re.compile(r"!\[([^\]]*)\]\(([^)]+)\)")
+
+
+@dataclass
+class Flashcard:
+    """Represents a single flashcard with question and answer."""
+
+    question: str
+    answer: str
+    source_file: str
+    line_number: int
+    images: list[str] = field(default_factory=list)  # List of image paths
+
+
+def find_flashcard_files(directory: str) -> list[Path]:
+    """
+    Search for markdown files containing '#flashcards' in the given directory.
+
+    Args:
+        directory: Path to search for markdown files
+
+    Returns:
+        List of file paths containing '#flashcards'
+    """
+    flashcard_files = []
+    search_path = Path(directory)
+
+    if not search_path.exists():
+        print(f"Error: Directory '{directory}' does not exist")
+        return flashcard_files
+
+    for md_file in search_path.rglob("*.md"):
+        try:
+            content = md_file.read_text(encoding="utf-8")
+            if "#flashcards" in content:
+                flashcard_files.append(md_file)
+        except (IOError, UnicodeDecodeError) as e:
+            print(f"Warning: Could not read {md_file}: {e}")
+
+    return flashcard_files
+
+
+def find_images_in_text(text: str) -> list[str]:
+    """
+    Find image references in text (Obsidian and Markdown formats).
+
+    Args:
+        text: Text to search for image references
+
+    Returns:
+        List of image filenames/paths found
+    """
+    images = []
+
+    # Find Obsidian wiki-style images: ![[image.png]]
+    for match in OBSIDIAN_IMAGE_PATTERN.finditer(text):
+        images.append(match.group(1))
+
+    # Find Markdown-style images: ![alt](path/to/image.png)
+    for match in MARKDOWN_IMAGE_PATTERN.finditer(text):
+        images.append(match.group(2))
+
+    return images
+
+
+def resolve_image_path(
+    image_ref: str, source_file: Path, notes_dir: Path
+) -> Path | None:
+    """
+    Resolve an image reference to an actual file path.
+
+    Args:
+        image_ref: Image reference from markdown (filename or relative path)
+        source_file: Path to the source markdown file
+        notes_dir: Root notes directory
+
+    Returns:
+        Resolved Path to the image file, or None if not found
+    """
+    # Try different locations
+    possible_paths = [
+        # Same directory as the markdown file
+        source_file.parent / image_ref,
+        # Relative to notes root
+        notes_dir / image_ref,
+        # In an "attachments" folder next to the file
+        source_file.parent / "attachments" / image_ref,
+        # In a global "attachments" folder
+        notes_dir / "attachments" / image_ref,
+        # In a "_resources" folder
+        notes_dir / "_resources" / image_ref,
+    ]
+
+    for path in possible_paths:
+        if path.exists() and path.is_file():
+            return path
+
+    # Try to find the file by name anywhere in the notes directory
+    image_name = Path(image_ref).name
+    for found_path in notes_dir.rglob(image_name):
+        if found_path.is_file():
+            return found_path
+
+    return None
+
+
+def extract_flashcards(filepath: Path) -> list[Flashcard]:
+    """
+    Extract flashcards from a markdown file.
+
+    Flashcards are detected by:
+    - '::' format: question :: answer (same line)
+    - '?' format (multi-line):
+        Line 1: question
+        Line 2: ?
+        Line 3+: answer lines
+
+    Args:
+        filepath: Path to the markdown file
+
+    Returns:
+        List of Flashcard objects
+    """
+    flashcards = []
+
+    try:
+        content = filepath.read_text(encoding="utf-8")
+        lines = content.split("\n")
+
+        i = 0
+        while i < len(lines):
+            line = lines[i].strip()
+            line_num = i + 1
+
+            # Skip empty lines and lines that are just tags/headers
+            if not line or line.startswith("#"):
+                i += 1
+                continue
+
+            # Check for '::' separator (single line format)
+            if "::" in line:
+                parts = line.split("::", 1)
+                if len(parts) == 2:
+                    question = parts[0].strip()
+                    answer = parts[1].strip()
+                    if question and answer:
+                        # Find images in the answer
+                        images = find_images_in_text(answer)
+                        flashcards.append(
+                            Flashcard(
+                                question=question,
+                                answer=answer,
+                                source_file=str(filepath),
+                                line_number=line_num,
+                                images=images,
+                            )
+                        )
+                i += 1
+
+            # Check if next line is just '?' (multi-line format)
+            elif i + 1 < len(lines) and lines[i + 1].strip() == "?":
+                question = line
+                i += 2  # Skip question and '?' line
+
+                answer_lines = []
+                # Collect answer lines until we hit an empty line, header, or new card
+                while i < len(lines):
+                    next_line = lines[i].strip()
+
+                    # Stop at empty line, header, or '::' line
+                    if not next_line or next_line.startswith("#") or "::" in next_line:
+                        break
+
+                    # Stop if this line is followed by '?' (new question)
+                    if i + 1 < len(lines) and lines[i + 1].strip() == "?":
+                        break
+
+                    answer_lines.append(next_line)
+                    i += 1
+
+                if answer_lines:
+                    answer = "\n".join(answer_lines)
+                    # Find images in the answer
+                    images = find_images_in_text(answer)
+                    flashcards.append(
+                        Flashcard(
+                            question=question,
+                            answer=answer,
+                            source_file=str(filepath),
+                            line_number=line_num,
+                            images=images,
+                        )
+                    )
+            else:
+                i += 1
+
+    except (IOError, UnicodeDecodeError) as e:
+        print(f"Warning: Could not read {filepath}: {e}")
+
+    return flashcards
+
+
+def get_deck_name_from_file(filepath: Path) -> str:
+    """
+    Generate a deck name from the file path.
+
+    Args:
+        filepath: Path to the markdown file
+
+    Returns:
+        Deck name based on filename (without extension) with o_ prefix
+    """
+    return f"o_{filepath.stem}"
+
+
+def convert_images_to_html(
+    text: str,
+    images: list[str],
+    source_file: Path,
+    notes_dir: Path,
+    col: SyncableCollection,
+) -> tuple[str, bool]:
+    """
+    Convert image references in text to HTML img tags and add media files.
+
+    Args:
+        text: Original text with image references
+        images: List of image references found in the text
+        source_file: Path to the source markdown file
+        notes_dir: Root notes directory
+        col: Anki collection to add media to
+
+    Returns:
+        Tuple of (text with image references converted to HTML img tags, whether any media was added)
+    """
+    result = text
+    any_media_added = False
+
+    for image_ref in images:
+        # Resolve the image path
+        image_path = resolve_image_path(image_ref, source_file, notes_dir)
+
+        if image_path and image_path.exists():
+            try:
+                # Add media to collection
+                media_filename = col.add_media(image_path)
+                html_img = f'<img src="{media_filename}">'
+
+                # Replace both Obsidian and Markdown style references
+                result = result.replace(f"![[{image_ref}]]", html_img)
+                result = re.sub(
+                    rf"!\[[^\]]*\]\({re.escape(image_ref)}\)", html_img, result
+                )
+                print(f"    Added media: {media_filename}")
+                any_media_added = True
+            except Exception as e:
+                print(f"    Warning: Could not add media {image_ref}: {e}")
+        else:
+            print(f"    Warning: Image not found: {image_ref}")
+
+    return result, any_media_added
+
+
+def sync_flashcards_to_anki(
+    flashcards: list[Flashcard],
+    endpoint: str,
+    username: str,
+    password: str,
+    notes_dir: str = "/mnt/c/Users/a177164/Nextcloud/notes/",
+) -> None:
+    """
+    Sync flashcards to the Anki server, creating one deck per source file.
+
+    Args:
+        flashcards: List of Flashcard objects to sync
+        endpoint: Anki sync server endpoint
+        username: Anki username
+        password: Anki password
+    """
+    if not flashcards:
+        print("No flashcards to sync")
+        return
+
+    print(f"\nConnecting to Anki server at {endpoint}...")
+
+    # Login to get auth token
+    auth = SyncClient.login(username, password, endpoint)
+    print("Login successful!")
+
+    # Create a temporary directory for the collection
+    with tempfile.TemporaryDirectory() as temp_dir:
+        temp_path = Path(temp_dir)
+        col_path = temp_path / "collection.anki2"
+        media_path = temp_path / "collection.media"
+
+        http = HttpSyncClient(auth)
+
+        print("Downloading collection from server...")
+        col_data = http.download()
+        col_path.write_bytes(col_data)
+        print(f"Downloaded collection ({len(col_data)} bytes)")
+
+        # Open the collection with explicit media folder
+        col = SyncableCollection(col_path, media_folder=media_path)
+
+        # Track if any media was added
+        media_added = False
+
+        # Group flashcards by source file
+        flashcards_by_file: dict[str, list[Flashcard]] = {}
+        for card in flashcards:
+            if card.source_file not in flashcards_by_file:
+                flashcards_by_file[card.source_file] = []
+            flashcards_by_file[card.source_file].append(card)
+
+        # Get existing notes to check for duplicates and updates
+        # Maps question -> (note_id, current_answer)
+        existing_notes: dict[str, tuple[int, str]] = {}
+        for row in col.db.execute("SELECT id, flds FROM notes"):
+            # flds format is "front\x1fback"
+            fields = row[1].split("\x1f")
+            if len(fields) >= 2:
+                existing_notes[fields[0].strip()] = (row[0], fields[1].strip())
+
+        # Process each file's flashcards into its own deck
+        total_added = 0
+        total_skipped = 0
+        total_updated = 0
+
+        for source_file, cards in flashcards_by_file.items():
+            filepath = Path(source_file)
+            deck_name = get_deck_name_from_file(filepath)
+
+            # Create or get the deck
+            deck_id = col.get_deck_id(deck_name)
+            if deck_id is None:
+                print(f"\nCreating deck: {deck_name}")
+                deck_id = col.create_deck(deck_name)
+            else:
+                print(f"\nUsing existing deck: {deck_name}")
+
+            # Add flashcards for this file
+            added_count = 0
+            skipped_count = 0
+            updated_count = 0
+
+            for card in cards:
+                # Process answer - handle images and convert newlines
+                answer_html = card.answer
+
+                # If there are images, process them
+                if card.images:
+                    answer_html, added = convert_images_to_html(
+                        answer_html,
+                        card.images,
+                        filepath,
+                        Path(notes_dir),
+                        col,
+                    )
+                    if added:
+                        media_added = True
+
+                # Convert newlines to HTML breaks
+                answer_html = answer_html.replace("\n", "<br>")
+
+                # Check if card already exists
+                if card.question in existing_notes:
+                    note_id, current_answer = existing_notes[card.question]
+
+                    # Check if answer has changed
+                    if current_answer != answer_html:
+                        try:
+                            # Update the note's fields and modification time
+                            new_flds = f"{card.question}\x1f{answer_html}"
+                            col.db.execute(
+                                "UPDATE notes SET flds = ?, mod = ? WHERE id = ?",
+                                (new_flds, int(time.time()), note_id),
+                            )
+                            updated_count += 1
+                            print(f"  Updated: {card.question[:50]}...")
+                        except Exception as e:
+                            print(
+                                f"  Error updating card '{card.question[:30]}...': {e}"
+                            )
+                    else:
+                        print(f"  Skipping unchanged: {card.question[:50]}...")
+                        skipped_count += 1
+                    continue
+
+                try:
+                    col.add_note(
+                        front=card.question,
+                        back=answer_html,
+                        deck=deck_id,
+                    )
+                    existing_notes[card.question] = (0, answer_html)  # Add to tracking
+                    added_count += 1
+                    print(f"  Added: {card.question[:50]}...")
+                except Exception as e:
+                    print(f"  Error adding card '{card.question[:30]}...': {e}")
+
+            print(
+                f"  -> {added_count} added, {updated_count} updated, {skipped_count} unchanged"
+            )
+            total_added += added_count
+            total_skipped += skipped_count
+            total_updated += updated_count
+
+        print(
+            f"\nTotal: {total_added} added, {total_updated} updated, {total_skipped} unchanged"
+        )
+
+        if total_added == 0 and total_updated == 0:
+            print("No changes to upload, skipping sync")
+            col.close()
+            http.close()
+            return
+
+        # Upload collection back to server
+        print("\nUploading collection to server...")
+        col_bytes = col.close_for_full_upload()
+        result = http.upload(col_bytes)
+
+        if result == "OK":
+            print("Collection upload successful!")
+        else:
+            print(f"Collection upload failed: {result}")
+
+        http.close()
+
+        # Sync media if any was added
+        if media_added:
+            print("\nSyncing media files...")
+            media_sync = MediaSyncClient(media_path, auth)
+            media_sync.register_local_changes()
+            media_sync.sync()
+            media_sync.close()
+            print("Media sync complete!")
+
+
+def main():
+    # Load environment variables
+    load_dotenv()
+
+    endpoint = os.getenv("ANKI_ENDPOINT")
+    username = os.getenv("ANKI_USERNAME")
+    password = os.getenv("ANKI_PASSWORD")
+
+    if not endpoint or not username or not password:
+        print("Error: Missing environment variables. Please set:")
+        print("  ANKI_ENDPOINT, ANKI_USERNAME, ANKI_PASSWORD")
+        return
+
+    notes_directory = "/mnt/c/Users/a177164/Nextcloud/notes/"
+
+    print(f"Searching for markdown files with #flashcards in: {notes_directory}")
+    print("=" * 70)
+
+    files = find_flashcard_files(notes_directory)
+
+    if not files:
+        print("\nNo files found containing '#flashcards'")
+        return
+
+    print(f"\nFound {len(files)} file(s) containing '#flashcards'\n")
+
+    all_flashcards: list[Flashcard] = []
+
+    for filepath in sorted(files):
+        flashcards = extract_flashcards(filepath)
+        all_flashcards.extend(flashcards)
+
+        if flashcards:
+            print(f"\n{filepath}")
+            print("-" * 70)
+            for card in flashcards:
+                print(f"  Q: {card.question}")
+                print(f"  A: {card.answer}")
+                print(f"  (line {card.line_number})")
+                print()
+
+    print("=" * 70)
+    print(f"Total flashcards found: {len(all_flashcards)}")
+
+    # Sync to Anki
+    sync_flashcards_to_anki(
+        flashcards=all_flashcards,
+        endpoint=endpoint,
+        username=username,
+        password=password,
+        notes_dir=notes_directory,
+    )
+
+
+if __name__ == "__main__":
+    main()
