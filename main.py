@@ -41,15 +41,59 @@ class Flashcard:
     images: list[str] = field(default_factory=list)  # List of image paths
 
 
+def has_flashcards_tag(content: str) -> bool:
+    """
+    Check if content has flashcards tag either as #flashcards or in YAML frontmatter.
+
+    Args:
+        content: File content to check
+
+    Returns:
+        True if flashcards tag is found
+    """
+    # Check for inline #flashcards tag
+    if "#flashcards" in content:
+        return True
+
+    # Check for YAML frontmatter
+    if content.startswith("---"):
+        # Find the closing ---
+        end_idx = content.find("---", 3)
+        if end_idx != -1:
+            frontmatter = content[3:end_idx]
+            # Check for tags in frontmatter
+            # Supports formats:
+            # tags: [flashcards, other]
+            # tags: flashcards
+            # tags:
+            #   - flashcards
+            for line in frontmatter.split("\n"):
+                line = line.strip()
+                if line.startswith("tags:"):
+                    # tags: flashcards or tags: [flashcards, ...]
+                    tag_value = line[5:].strip()
+                    if "flashcards" in tag_value:
+                        return True
+                elif line == "- flashcards":
+                    # YAML list format under tags:
+                    return True
+
+    return False
+
+
 def find_flashcard_files(directory: str) -> list[Path]:
     """
-    Search for markdown files containing '#flashcards' in the given directory.
+    Search for markdown files containing flashcards tag in the given directory.
+
+    Checks for:
+    - Inline #flashcards tag
+    - YAML frontmatter tags containing 'flashcards'
 
     Args:
         directory: Path to search for markdown files
 
     Returns:
-        List of file paths containing '#flashcards'
+        List of file paths containing flashcards tag
     """
     flashcard_files = []
     search_path = Path(directory)
@@ -61,7 +105,7 @@ def find_flashcard_files(directory: str) -> list[Path]:
     for md_file in search_path.rglob("*.md"):
         try:
             content = md_file.read_text(encoding="utf-8")
-            if "#flashcards" in content:
+            if has_flashcards_tag(content):
                 flashcard_files.append(md_file)
         except (IOError, UnicodeDecodeError) as e:
             print(f"Warning: Could not read {md_file}: {e}")
@@ -140,9 +184,9 @@ def extract_flashcards(filepath: Path) -> list[Flashcard]:
     Flashcards are detected by:
     - '::' format: question :: answer (same line)
     - '?' format (multi-line):
-        Line 1: question
-        Line 2: ?
-        Line 3+: answer lines
+        Question line(s)
+        ?
+        Answer line(s)
 
     Args:
         filepath: Path to the markdown file
@@ -186,13 +230,31 @@ def extract_flashcards(filepath: Path) -> list[Flashcard]:
                         )
                 i += 1
 
-            # Check if next line is just '?' (multi-line format)
-            elif i + 1 < len(lines) and lines[i + 1].strip() == "?":
-                question = line
-                i += 2  # Skip question and '?' line
+            # Check if this line is '?' (multi-line format separator)
+            elif line == "?":
+                # Look backwards to collect question lines
+                question_lines = []
+                j = i - 1
+                while j >= 0:
+                    prev_line = lines[j].strip()
+                    # Stop at empty line, header, or '::' line
+                    if not prev_line or prev_line.startswith("#") or "::" in prev_line:
+                        break
+                    # Stop if we hit a '?' (previous card's separator)
+                    if prev_line == "?":
+                        break
+                    question_lines.insert(0, prev_line)
+                    j -= 1
 
+                # Record the line number of the first question line
+                first_question_line = (
+                    j + 2
+                )  # +1 for 0-index, +1 for next line after stop
+
+                i += 1  # Move past '?' line
+
+                # Collect answer lines
                 answer_lines = []
-                # Collect answer lines until we hit an empty line, header, or new card
                 while i < len(lines):
                     next_line = lines[i].strip()
 
@@ -200,14 +262,15 @@ def extract_flashcards(filepath: Path) -> list[Flashcard]:
                     if not next_line or next_line.startswith("#") or "::" in next_line:
                         break
 
-                    # Stop if this line is followed by '?' (new question)
-                    if i + 1 < len(lines) and lines[i + 1].strip() == "?":
+                    # Stop if this line is '?' (new card's separator)
+                    if next_line == "?":
                         break
 
                     answer_lines.append(next_line)
                     i += 1
 
-                if answer_lines:
+                if question_lines and answer_lines:
+                    question = "\n".join(question_lines)
                     answer = "\n".join(answer_lines)
                     # Find images in the answer
                     images = find_images_in_text(answer)
@@ -216,7 +279,7 @@ def extract_flashcards(filepath: Path) -> list[Flashcard]:
                             question=question,
                             answer=answer,
                             source_file=str(filepath),
-                            line_number=line_num,
+                            line_number=first_question_line,
                             images=images,
                         )
                     )
