@@ -17,7 +17,6 @@ from ankiclientsync import (
     HttpSyncClient,
     MediaSyncClient,
     SyncActionRequired,
-    SyncAuth,
     SyncClient,
     SyncableCollection,
 )
@@ -353,6 +352,40 @@ def convert_images_to_html(
     return result, any_media_added
 
 
+def delete_note_with_graves(col: SyncableCollection, note_id: int) -> None:
+    """
+    Delete a note and its cards, recording in graves table for incremental sync.
+
+    This properly records the deletion so it syncs to other clients.
+
+    Args:
+        col: The Anki collection
+        note_id: The note ID to delete
+    """
+    # Get card IDs for this note
+    card_ids = [
+        row[0]
+        for row in col.db.execute("SELECT id FROM cards WHERE nid = ?", (note_id,))
+    ]
+
+    # Record cards in graves (type 0 = card)
+    for card_id in card_ids:
+        col.db.execute(
+            "INSERT OR IGNORE INTO graves (usn, oid, type) VALUES (-1, ?, 0)",
+            (card_id,),
+        )
+
+    # Record note in graves (type 1 = note)
+    col.db.execute(
+        "INSERT OR IGNORE INTO graves (usn, oid, type) VALUES (-1, ?, 1)",
+        (note_id,),
+    )
+
+    # Delete cards and note
+    col.db.execute("DELETE FROM cards WHERE nid = ?", (note_id,))
+    col.db.execute("DELETE FROM notes WHERE id = ?", (note_id,))
+
+
 def sync_flashcards_to_anki(
     flashcards: list[Flashcard],
     endpoint: str,
@@ -362,6 +395,8 @@ def sync_flashcards_to_anki(
 ) -> None:
     """
     Sync flashcards to the Anki server, creating one deck per source file.
+
+    Uses incremental sync to preserve sync state for other Anki clients.
 
     Args:
         flashcards: List of Flashcard objects to sync
@@ -405,19 +440,43 @@ def sync_flashcards_to_anki(
                 flashcards_by_file[card.source_file] = []
             flashcards_by_file[card.source_file].append(card)
 
-        # Get existing notes to check for duplicates and updates
-        # Maps question -> (note_id, current_answer)
-        existing_notes: dict[str, tuple[int, str]] = {}
-        for row in col.db.execute("SELECT id, flds FROM notes"):
+        # Get existing notes in managed decks (o_* prefix) to check for duplicates and updates
+        # Maps (question, deck_id) -> (note_id, current_answer)
+        existing_notes: dict[tuple[str, int], tuple[int, str]] = {}
+
+        # Get all managed deck IDs (decks with o_ prefix)
+        managed_deck_ids: set[int] = set()
+        deck_name_to_id: dict[str, int] = {}
+        for row in col.db.execute("SELECT id, name FROM decks"):
+            if row[1].startswith("o_"):
+                managed_deck_ids.add(row[0])
+                deck_name_to_id[row[1]] = row[0]
+
+        # Get notes in managed decks
+        for row in col.db.execute(
+            """
+            SELECT n.id, n.flds, c.did 
+            FROM notes n 
+            JOIN cards c ON c.nid = n.id
+            """
+        ):
             # flds format is "front\x1fback"
             fields = row[1].split("\x1f")
-            if len(fields) >= 2:
-                existing_notes[fields[0].strip()] = (row[0], fields[1].strip())
+            deck_id = row[2]
+            if len(fields) >= 2 and deck_id in managed_deck_ids:
+                existing_notes[(fields[0].strip(), deck_id)] = (
+                    row[0],
+                    fields[1].strip(),
+                )
+
+        # Track all current (question, deck_id) pairs from markdown files
+        all_current_cards: set[tuple[str, int]] = set()
 
         # Process each file's flashcards into its own deck
         total_added = 0
         total_skipped = 0
         total_updated = 0
+        total_deleted = 0
 
         for source_file, cards in flashcards_by_file.items():
             filepath = Path(source_file)
@@ -436,7 +495,18 @@ def sync_flashcards_to_anki(
             skipped_count = 0
             updated_count = 0
 
+            # Track questions we've already processed in this file to detect duplicates
+            processed_questions_in_file: set[str] = set()
+
             for card in cards:
+                # Check for duplicate questions within the same file
+                if card.question in processed_questions_in_file:
+                    print(
+                        f"  Warning: Duplicate question in file, skipping: {card.question[:50]}..."
+                    )
+                    continue
+                processed_questions_in_file.add(card.question)
+
                 # Process answer - handle images and convert newlines
                 answer_html = card.answer
 
@@ -455,17 +525,23 @@ def sync_flashcards_to_anki(
                 # Convert newlines to HTML breaks
                 answer_html = answer_html.replace("\n", "<br>")
 
-                # Check if card already exists
-                if card.question in existing_notes:
-                    note_id, current_answer = existing_notes[card.question]
+                # Create key for this card (question + deck)
+                card_key = (card.question, deck_id)
+
+                # Track this card for deletion check later
+                all_current_cards.add(card_key)
+
+                # Check if card already exists in this deck
+                if card_key in existing_notes:
+                    note_id, current_answer = existing_notes[card_key]
 
                     # Check if answer has changed
                     if current_answer != answer_html:
                         try:
-                            # Update the note's fields and modification time
+                            # Update the note's fields, modification time, and set usn=-1 for sync
                             new_flds = f"{card.question}\x1f{answer_html}"
                             col.db.execute(
-                                "UPDATE notes SET flds = ?, mod = ? WHERE id = ?",
+                                "UPDATE notes SET flds = ?, mod = ?, usn = -1 WHERE id = ?",
                                 (new_flds, int(time.time()), note_id),
                             )
                             updated_count += 1
@@ -485,7 +561,7 @@ def sync_flashcards_to_anki(
                         back=answer_html,
                         deck=deck_id,
                     )
-                    existing_notes[card.question] = (0, answer_html)  # Add to tracking
+                    existing_notes[card_key] = (0, answer_html)  # Add to tracking
                     added_count += 1
                     print(f"  Added: {card.question[:50]}...")
                 except Exception as e:
@@ -498,26 +574,75 @@ def sync_flashcards_to_anki(
             total_skipped += skipped_count
             total_updated += updated_count
 
+        # Delete cards that no longer exist in markdown files
+        print("\nChecking for removed cards...")
+        for card_key, (note_id, _) in existing_notes.items():
+            if card_key not in all_current_cards:
+                question, _ = card_key
+                try:
+                    # Use proper deletion with graves table for incremental sync
+                    delete_note_with_graves(col, note_id)
+                    total_deleted += 1
+                    print(f"  Deleted: {question[:50]}...")
+                except Exception as e:
+                    print(f"  Error deleting card '{question[:30]}...': {e}")
+
         print(
-            f"\nTotal: {total_added} added, {total_updated} updated, {total_skipped} unchanged"
+            f"\nTotal: {total_added} added, {total_updated} updated, {total_deleted} deleted, {total_skipped} unchanged"
         )
 
-        if total_added == 0 and total_updated == 0:
+        if total_added == 0 and total_updated == 0 and total_deleted == 0:
             print("No changes to upload, skipping sync")
             col.close()
             http.close()
             return
 
-        # Upload collection back to server
-        print("\nUploading collection to server...")
-        col_bytes = col.close_for_full_upload()
-        result = http.upload(col_bytes)
+        # Update collection modification time and commit changes
+        col.db.execute(
+            "UPDATE col SET mod = ? WHERE id = 1", (int(time.time() * 1000),)
+        )
+        col.db.commit()
 
-        if result == "OK":
-            print("Collection upload successful!")
-        else:
-            print(f"Collection upload failed: {result}")
+        # Use incremental sync instead of full upload to preserve sync state
+        print("\nSyncing collection to server (incremental)...")
+        sync_client = SyncClient(col, auth)
 
+        try:
+            result = sync_client.sync()
+
+            if result.required == SyncActionRequired.NO_CHANGES:
+                print("Incremental sync successful!")
+            elif result.required == SyncActionRequired.FULL_SYNC:
+                # Schema changed, need full sync - ask user or default to upload
+                print("Schema changed, performing full upload...")
+                col_bytes = col.close_for_full_upload()
+                upload_result = http.upload(col_bytes)
+                if upload_result == "OK":
+                    print("Full upload successful!")
+                else:
+                    print(f"Full upload failed: {upload_result}")
+            else:
+                print(f"Sync completed with status: {result.required}")
+
+            if result.server_message:
+                print(f"Server message: {result.server_message}")
+
+        except Exception as e:
+            print(f"Incremental sync failed: {e}")
+            print("Falling back to full upload...")
+            # If incremental sync fails, fall back to full upload
+            try:
+                col_bytes = col.close_for_full_upload()
+                upload_result = http.upload(col_bytes)
+                if upload_result == "OK":
+                    print("Full upload successful!")
+                else:
+                    print(f"Full upload failed: {upload_result}")
+            except Exception as e2:
+                print(f"Full upload also failed: {e2}")
+
+        sync_client.close()
+        col.close()
         http.close()
 
         # Sync media if any was added
